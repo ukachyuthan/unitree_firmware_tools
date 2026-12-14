@@ -42,6 +42,19 @@ from features import (aes_key, air_modules, auth, bkstore, cloud_key, flash, mcu
 REPO = os.path.dirname(os.path.abspath(__file__))
 PAGE = os.path.join(REPO, "assets", "web", "index.html")
 FAVICON = os.path.join(REPO, "assets", "web", "favicon.svg")
+# Built static files for the embedded WebRTC control UI (see scripts/build-control-ui.sh),
+# served under the /control-ui/ URL prefix.
+CONTROL_UI_DIR = os.path.join(REPO, "assets", "web", "control-ui")
+CONTROL_UI_MIME = {
+    ".html": "text/html; charset=utf-8", ".htm": "text/html; charset=utf-8",
+    ".js": "text/javascript", ".mjs": "text/javascript",
+    ".css": "text/css", ".json": "application/json",
+    ".wasm": "application/wasm", ".svg": "image/svg+xml",
+    ".png": "image/png", ".jpg": "image/jpeg", ".jpeg": "image/jpeg",
+    ".gif": "image/gif", ".ico": "image/x-icon", ".webp": "image/webp",
+    ".map": "application/json", ".txt": "text/plain; charset=utf-8",
+    ".woff": "font/woff", ".woff2": "font/woff2", ".ttf": "font/ttf",
+}
 COOKIE = "fwtools_session"
 
 # ---- one-job-at-a-time runner ------------------------------------------------
@@ -422,6 +435,8 @@ class Handler(BaseHTTPRequestHandler):
             return self._serve_page()
         if u.path in ("/favicon.svg", "/favicon.ico"):
             return self._serve_file(FAVICON, "image/svg+xml", cache="max-age=86400")
+        if u.path == "/control-ui" or u.path.startswith("/control-ui/"):
+            return self._serve_control_ui(u.path)
         if u.path == "/api/session":
             sid = self._sid()
             if not auth.session_valid(sid):
@@ -512,6 +527,25 @@ class Handler(BaseHTTPRequestHandler):
     # --- page + auth ---
     def _serve_page(self):
         return self._serve_file(PAGE, "text/html; charset=utf-8")
+
+    def _serve_control_ui(self, path):
+        """Serve the built control SPA from CONTROL_UI_DIR under /control-ui/.
+        The resolved path is confined to CONTROL_UI_DIR to block traversal."""
+        rel = urllib.parse.unquote(path[len("/control-ui"):]).lstrip("/")
+        if rel in ("", "/"):
+            rel = "index.html"
+        # normalise and ensure the result stays inside the control-ui directory
+        base = os.path.realpath(CONTROL_UI_DIR)
+        target = os.path.realpath(os.path.join(base, rel))
+        if target != base and not target.startswith(base + os.sep):
+            return self._json({"error": "forbidden"}, 403)
+        if os.path.isdir(target):
+            target = os.path.join(target, "index.html")
+        ext = os.path.splitext(target)[1].lower()
+        ctype = CONTROL_UI_MIME.get(ext, "application/octet-stream")
+        # hashed Vite assets are immutable; the entry HTML must not be cached
+        cache = "no-store" if ext in (".html", ".htm") else "max-age=86400"
+        return self._serve_file(target, ctype, cache=cache)
 
     def _serve_file(self, path, ctype, cache="no-store"):
         try:

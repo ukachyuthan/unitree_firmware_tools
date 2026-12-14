@@ -284,6 +284,7 @@
   </div>
   <nav>
     <a data-tab="overview">Overview</a>
+    <a data-tab="control">Control</a>
     <a data-tab="secdev">Secondary development</a>
     <a data-tab="services">Services</a>
     <a data-tab="network">Network</a>
@@ -308,6 +309,14 @@
       <div class="bd"><dl class="kv" id="kv-system"></dl></div>
     </div>
   </div>
+</section>
+
+<!-- CONTROL (embedded WebRTC control UI) -->
+<section id="tab-control">
+  <iframe id="control-frame" title="Control UI"
+          allow="camera; microphone; fullscreen; gamepad; accelerometer; gyroscope"
+          allowfullscreen
+          style="display:block;width:100%;height:calc(100vh - 150px);min-height:420px;border:1px solid var(--line);border-radius:12px;background:var(--bg)"></iframe>
 </section>
 
 <!-- SECONDARY DEVELOPMENT -->
@@ -672,13 +681,15 @@ async function start(){
 }
 
 /* ---- tabs ---- */
-const TABS = ["overview","secdev","services","network","backup","settings","console"];
+const TABS = ["overview","control","secdev","services","network","backup","settings","console"];
 function showTab(t){
   if(!TABS.includes(t)) t = "overview";
   TABS.forEach(x=>$("tab-"+x).classList.toggle("on", x===t));
   document.querySelectorAll("nav a").forEach(a=>a.classList.toggle("on", a.dataset.tab===t));
   history.replaceState(null, "", "#"+t);
   clearInterval(svcTimer);
+  // Lazy-load the embedded control UI only when the tab is first opened.
+  if(t==="control"){ const f=$("control-frame"); if(f && !f.src) f.src="control-ui/index.html"; }
   if(t==="services"){ loadServices(); svcTimer = setInterval(loadServices, 5000); }
   if(t==="network") loadNetwork();
   if(t==="console") setTimeout(()=>$("conIn").focus(), 30);
