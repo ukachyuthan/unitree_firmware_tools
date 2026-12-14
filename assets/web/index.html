@@ -408,6 +408,32 @@
     </div>
     <pre class="log" id="net-out"></pre>
   </div>
+
+  <div class="panel">
+    <div class="hd"><h3>Auto WiFi (STA → AP fallback)</h3>
+      <span class="sub" id="arb-state">…</span>
+      <span class="right"><button class="sw sm" id="arb-sw" onclick="toggleArbiter()" aria-label="wifi arbiter"></button></span>
+    </div>
+    <div class="bd">
+      <p class="note">Prefer your home network when it's in range; otherwise bring up the robot's own
+        access point with the fixed credentials below. Decisions are made conservatively (hysteresis),
+        so it won't flap. AP is the guaranteed fallback — you can't lock yourself out.</p>
+      <div class="row"><input id="arb-home-ssid" placeholder="Home WiFi SSID" style="flex:1" autocomplete="off" spellcheck="false"></div>
+      <div class="row"><input type="password" id="arb-home-pass" placeholder="Home WiFi password (blank = keep saved)" style="flex:1" autocomplete="off"></div>
+      <div class="row"><input id="arb-ap-ssid" placeholder="Fallback AP name" style="flex:1" autocomplete="off" spellcheck="false"></div>
+      <div class="row"><input type="password" id="arb-ap-pass" placeholder="Fallback AP password (8–63 chars; blank = keep saved)" style="flex:1" autocomplete="off"></div>
+      <div class="row">
+        <label class="note">Band <select id="arb-ap-band"><option value="2.4">2.4 GHz</option><option value="5">5 GHz</option></select></label>
+        <label class="note">Channel <input type="number" id="arb-ap-chan" value="0" min="0" max="165" style="width:72px;padding:4px 6px"> (0 = auto)</label>
+      </div>
+      <div class="row">
+        <button class="primary" id="arb-save" onclick="saveArbiter()">Save settings</button>
+        <span class="note" id="arb-msg"></span>
+      </div>
+      <p class="note">Passwords are stored on the robot in <span class="mono">/unitree/etc/wifi/arbiter.conf</span> (readable only by root).
+        Create <span class="mono">/unitree/etc/wifi/arbiter.hold</span> to pause switching while driving.</p>
+    </div>
+  </div>
 </section>
 
 <!-- BACKUP -->
@@ -1630,6 +1656,7 @@ async function loadNetwork(){
       ["SSID", ssid, cls],
     ]);
     $("net-apply").disabled = !s.available;
+    loadArbiter();
   }catch(e){ if(!(e instanceof AuthError)) err(e.message); }
 }
 async function applyNetwork(){
@@ -1655,6 +1682,47 @@ async function stopNetwork(){
     const r = await api("/api/network","POST",{action:"stop"});
     $("net-out").textContent = r.out||""; $("net-msg").textContent = "stopped"; loadNetwork(); netWatch(20);
   }catch(e){ if(!(e instanceof AuthError)) $("net-msg").textContent = "error: "+e.message; }
+}
+
+/* ---- auto wifi arbiter (STA preferred, AP fallback) ---- */
+async function loadArbiter(){
+  try{
+    const s = await api("/api/wifi_arbiter","POST",{action:"status"});
+    const c = s.config||{};
+    $("arb-sw").classList.toggle("on", !!s.installed);
+    $("arb-state").textContent = s.installed ? (s.active?"running":"installed, not running") : "off";
+    if(document.activeElement!==$("arb-home-ssid")) $("arb-home-ssid").value = c.HOME_SSID||"";
+    if(document.activeElement!==$("arb-ap-ssid"))   $("arb-ap-ssid").value   = c.AP_SSID||"";
+    $("arb-ap-band").value = c.AP_BAND||"2.4";
+    $("arb-ap-chan").value = c.AP_CHAN||"0";
+    $("arb-home-pass").placeholder = c.HOME_PASS ? "Home WiFi password (saved — blank = keep)" : "Home WiFi password";
+    $("arb-ap-pass").placeholder   = c.AP_PASS   ? "Fallback AP password (saved — blank = keep)" : "Fallback AP password (8–63 chars)";
+  }catch(e){ /* arbiter status is best-effort */ }
+}
+async function saveArbiter(){
+  const body = {action:"config",
+    HOME_SSID:$("arb-home-ssid").value.trim(), HOME_PASS:$("arb-home-pass").value,
+    AP_SSID:$("arb-ap-ssid").value.trim(), AP_PASS:$("arb-ap-pass").value,
+    AP_BAND:$("arb-ap-band").value, AP_CHAN:$("arb-ap-chan").value};
+  if(!body.HOME_SSID){ $("arb-msg").textContent="enter your home WiFi SSID"; return; }
+  $("arb-save").disabled=true; $("arb-msg").textContent="saving…";
+  try{
+    const r = await api("/api/wifi_arbiter","POST",body);
+    if(r.ok){ $("arb-msg").textContent="saved"; $("arb-home-pass").value=""; $("arb-ap-pass").value=""; loadArbiter(); }
+    else $("arb-msg").textContent = "failed: "+(r.error||"?");
+  }catch(e){ if(!(e instanceof AuthError)) $("arb-msg").textContent="error: "+e.message; }
+  finally{ $("arb-save").disabled=false; }
+}
+async function toggleArbiter(){
+  const on = !$("arb-sw").classList.contains("on");
+  if(on && !$("arb-home-ssid").value.trim()){ $("arb-msg").textContent="set your home WiFi SSID and Save first"; return; }
+  if(!on && !(await uiConfirm("Switch auto-WiFi off? The robot stays in its current mode and won't switch automatically.", {ok:"Switch off"}))) return;
+  $("arb-sw").disabled=true; $("arb-msg").textContent = on?"installing…":"removing…";
+  try{
+    await api("/api/wifi_arbiter","POST",{action: on?"on":"off"});
+    $("arb-msg").textContent = ""; loadArbiter();
+  }catch(e){ if(!(e instanceof AuthError)) $("arb-msg").textContent="error: "+e.message; }
+  finally{ $("arb-sw").disabled=false; }
 }
 
 /* ---- console ---- */

@@ -37,7 +37,7 @@ import config
 import platforms
 from features import (aes_key, air_modules, auth, bkstore, cloud_key, flash, mcu_update, netstat, network, toggles,
                      partitions, prefs, secondary_dev, services, supervisor,
-                     updater, webservice)
+                     updater, webservice, wifi_arbiter)
 
 REPO = os.path.dirname(os.path.abspath(__file__))
 PAGE = os.path.join(REPO, "assets", "web", "index.html")
@@ -492,6 +492,7 @@ class Handler(BaseHTTPRequestHandler):
                      "/api/backup": self._backup_action,
                      "/api/services": self._service_action,
                      "/api/network": self._network,
+                     "/api/wifi_arbiter": self._wifi_arbiter,
                      "/api/console": lambda b: self._json(console_exec(b.get("cmd", ""), b.get("timeout"))),
                      "/api/guardian": self._guardian,
                      "/api/webservice": self._webservice,
@@ -923,6 +924,21 @@ class Handler(BaseHTTPRequestHandler):
         if action == "status":
             return self._json(network.status(root))
         return self._json({"error": "bad action (expected ap|sta|stop|status)"}, 400)
+
+    # --- STA-preferred / AP-fallback wifi arbiter ---
+    def _wifi_arbiter(self, body):
+        root = self.robot.root
+        action = body.get("action", "status")
+        if action == "status":
+            return self._json(wifi_arbiter.status(root))
+        if action == "config":
+            return self._json(wifi_arbiter.set_config(body, root))
+        if action in ("on", "off"):
+            lines = []
+            (wifi_arbiter.install if action == "on" else wifi_arbiter.uninstall)(log=lines.append)
+            prefs.set("wifi_arbiter", action == "on")
+            return self._json({"lines": lines, "status": wifi_arbiter.status(root)})
+        return self._json({"error": "bad action (expected status|config|on|off)"}, 400)
 
     # --- guardian / web service switches (quick, synchronous) ---
     def _guardian(self, body):

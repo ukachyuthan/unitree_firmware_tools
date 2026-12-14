@@ -1,0 +1,21 @@
+[Unit]
+Description=Unitree WiFi Arbiter (STA-preferred, AP fallback)
+Documentation=https://github.com/legion1581/unitree_firmware_tools
+# Independent of the main stack, like the guardian, so it keeps working if the
+# robot software is unhealthy. Cooperates with unitree-guardian (which keeps the
+# chosen mode alive); this service only decides which mode to be in.
+DefaultDependencies=no
+After=network-pre.target unitree-guardian.service
+Conflicts=shutdown.target
+Before=shutdown.target
+
+[Service]
+Type=simple
+ExecStart=/usr/local/sbin/unitree-wifi-arbiter.sh
+Restart=always
+RestartSec=5
+OOMScoreAdjust=-700
+KillMode=process
+
+[Install]
+WantedBy=multi-user.target
