@@ -19,6 +19,8 @@ lasts one hour. See features/auth.py.
 """
 import argparse
 import hashlib
+import http.client
+import ipaddress
 import json
 import os
 import re
@@ -42,7 +44,42 @@ from features import (aes_key, air_modules, auth, bkstore, cloud_key, flash, mcu
 REPO = os.path.dirname(os.path.abspath(__file__))
 PAGE = os.path.join(REPO, "assets", "web", "index.html")
 FAVICON = os.path.join(REPO, "assets", "web", "favicon.svg")
+# Built static files for the embedded WebRTC control UI (see scripts/build-control-ui.sh),
+# served under the /control-ui/ URL prefix.
+CONTROL_UI_DIR = os.path.join(REPO, "assets", "web", "control-ui")
+CONTROL_UI_MIME = {
+    ".html": "text/html; charset=utf-8", ".htm": "text/html; charset=utf-8",
+    ".js": "text/javascript", ".mjs": "text/javascript",
+    ".css": "text/css", ".json": "application/json",
+    ".wasm": "application/wasm", ".svg": "image/svg+xml",
+    ".png": "image/png", ".jpg": "image/jpeg", ".jpeg": "image/jpeg",
+    ".gif": "image/gif", ".ico": "image/x-icon", ".webp": "image/webp",
+    ".map": "application/json", ".txt": "text/plain; charset=utf-8",
+    ".woff": "font/woff", ".woff2": "font/woff2", ".ttf": "font/ttf",
+    ".glb": "model/gltf-binary", ".gltf": "model/gltf+json", ".bin": "application/octet-stream",
+}
 COOKIE = "fwtools_session"
+
+# The embedded WebRTC control UI (served under /control-ui/) talks to the
+# robot's own WebRTC signaling server by POSTing con_notify / con_ing_* /
+# offer to a reverse-proxy path, /robot-api/<path>, with an
+# "X-Robot-Host: <ip>:<port>" header naming the signaling endpoint. The
+# standalone unitree_ui dev/prod server implements this proxy; firmware_tools
+# must too, or every Connect attempt 404s. We forward only to the two known
+# signaling ports and only to private/loopback addresses, so this can never
+# be used to proxy to an arbitrary public host.
+ROBOT_API_PREFIX = "/robot-api"
+SIGNALING_PORTS = {9991, 8081}
+
+
+def _is_private_host(host):
+    """True only for loopback / private / link-local literal IPs. Hostnames
+    are refused (no DNS lookups → no DNS-rebinding/SSRF surface)."""
+    try:
+        ip = ipaddress.ip_address(host)
+    except ValueError:
+        return False
+    return ip.is_loopback or ip.is_private or ip.is_link_local
 
 # ---- one-job-at-a-time runner ------------------------------------------------
 _JOB_LOCK = threading.Lock()
@@ -414,6 +451,67 @@ class Handler(BaseHTTPRequestHandler):
         except ValueError:
             return {}
 
+    # --- WebRTC signaling reverse proxy (for the embedded control UI) ---
+    def _robot_api_proxy(self, method):
+        """Forward a signaling request to the robot's own WebRTC server.
+
+        Target endpoint comes from the X-Robot-Host header (host:port); the
+        request path is this URL with the /robot-api prefix stripped (query
+        string preserved). Only the known signaling ports and only private/
+        loopback hosts are allowed. Unauthenticated on purpose: the control
+        UI it serves is itself unauthenticated, matching standalone
+        unitree_ui, and the host/port allowlist is the guard."""
+        raw = self.path[len(ROBOT_API_PREFIX):] or "/"
+        if not raw.startswith("/"):
+            raw = "/" + raw
+        target = self.headers.get("X-Robot-Host") or ""
+        host, _, port_s = target.partition(":")
+        try:
+            port = int(port_s)
+        except ValueError:
+            port = 0
+        if not host or port not in SIGNALING_PORTS or not _is_private_host(host):
+            return self._json({"error": "missing or disallowed X-Robot-Host "
+                                        "(expected <private-ip>:9991|8081)"}, 400)
+        n = int(self.headers.get("Content-Length") or 0)
+        body = self.rfile.read(n) if n > 0 else b""
+        headers = {}
+        if body:
+            headers["Content-Type"] = self.headers.get("Content-Type") or "application/json"
+            headers["Content-Length"] = str(len(body))
+        conn = None
+        try:
+            conn = http.client.HTTPConnection(host, port, timeout=10)
+            conn.request(method, raw, body=body or None, headers=headers)
+            resp = conn.getresponse()
+            data = resp.read()
+        except OSError as e:
+            return self._json({"error": f"robot signaling unreachable at "
+                                        f"{host}:{port}: {e}"}, 502)
+        finally:
+            if conn is not None:
+                try:
+                    conn.close()
+                except Exception:
+                    pass
+        self.send_response(resp.status)
+        ctype = resp.getheader("Content-Type")
+        if ctype:
+            self.send_header("Content-Type", ctype)
+        self.send_header("Content-Length", str(len(data)))
+        self.send_header("Cache-Control", "no-store")
+        self.end_headers()
+        if method != "HEAD":
+            self.wfile.write(data)
+
+    def do_HEAD(self):
+        u = urlparse(self.path)
+        if u.path == ROBOT_API_PREFIX or u.path.startswith(ROBOT_API_PREFIX + "/"):
+            return self._robot_api_proxy("HEAD")
+        self.send_response(501)
+        self.send_header("Content-Length", "0")
+        self.end_headers()
+
     # --- routing ---
     def do_GET(self):
         u = urlparse(self.path)
@@ -422,6 +520,17 @@ class Handler(BaseHTTPRequestHandler):
             return self._serve_page()
         if u.path in ("/favicon.svg", "/favicon.ico"):
             return self._serve_file(FAVICON, "image/svg+xml", cache="max-age=86400")
+        if u.path == "/control-ui" or u.path.startswith("/control-ui/"):
+            return self._serve_control_ui(u.path)
+        if u.path == ROBOT_API_PREFIX or u.path.startswith(ROBOT_API_PREFIX + "/"):
+            return self._robot_api_proxy("GET")
+        # Root-absolute assets the embedded control UI references outside its
+        # /control-ui/ prefix (/icons/..., /sprites/..., /libvoxel.wasm, ...).
+        # Served pre-auth, like the control UI itself. Falls through if no such
+        # file exists so real routes below still run.
+        if u.path != "/" and not u.path.startswith("/api/"):
+            if self._maybe_serve_bundled_asset(u.path):
+                return
         if u.path == "/api/session":
             sid = self._sid()
             if not auth.session_valid(sid):
@@ -470,6 +579,11 @@ class Handler(BaseHTTPRequestHandler):
 
     def do_POST(self):
         u = urlparse(self.path)
+        # WebRTC signaling proxy for the embedded control UI: handled before
+        # the auth + JSON-content-type gates (it carries its own JSON but must
+        # work without a firmware-tools login, like the control UI it serves).
+        if u.path == ROBOT_API_PREFIX or u.path.startswith(ROBOT_API_PREFIX + "/"):
+            return self._robot_api_proxy("POST")
         # the rootfs upload is a raw octet-stream, not JSON
         if u.path == "/api/flash/upload":
             if not self._authed():
@@ -512,6 +626,49 @@ class Handler(BaseHTTPRequestHandler):
     # --- page + auth ---
     def _serve_page(self):
         return self._serve_file(PAGE, "text/html; charset=utf-8")
+
+    def _serve_control_ui(self, path):
+        """Serve the built control SPA from CONTROL_UI_DIR under /control-ui/.
+        The resolved path is confined to CONTROL_UI_DIR to block traversal."""
+        rel = urllib.parse.unquote(path[len("/control-ui"):]).lstrip("/")
+        if rel in ("", "/"):
+            rel = "index.html"
+        # normalise and ensure the result stays inside the control-ui directory
+        base = os.path.realpath(CONTROL_UI_DIR)
+        target = os.path.realpath(os.path.join(base, rel))
+        if target != base and not target.startswith(base + os.sep):
+            return self._json({"error": "forbidden"}, 403)
+        if os.path.isdir(target):
+            target = os.path.join(target, "index.html")
+        ext = os.path.splitext(target)[1].lower()
+        ctype = CONTROL_UI_MIME.get(ext, "application/octet-stream")
+        # hashed Vite assets are immutable; the entry HTML must not be cached
+        cache = "no-store" if ext in (".html", ".htm") else "max-age=86400"
+        return self._serve_file(target, ctype, cache=cache)
+
+    def _maybe_serve_bundled_asset(self, path):
+        """Serve a file from the control-ui bundle for a ROOT-absolute request
+        (e.g. /icons/foo.svg, /sprites/x.png, /libvoxel.wasm, /models/...).
+
+        The embedded control UI references its public assets by absolute path,
+        so the browser requests them at the server root rather than under the
+        /control-ui/ prefix. We map such a request onto the bundle's files.
+        Returns True if a file was served, False to let normal routing
+        continue. Confined to CONTROL_UI_DIR to block traversal."""
+        rel = urllib.parse.unquote(path).lstrip("/")
+        if not rel:
+            return False
+        base = os.path.realpath(CONTROL_UI_DIR)
+        target = os.path.realpath(os.path.join(base, rel))
+        if target != base and not target.startswith(base + os.sep):
+            return False
+        if not os.path.isfile(target):
+            return False
+        ext = os.path.splitext(target)[1].lower()
+        ctype = CONTROL_UI_MIME.get(ext, "application/octet-stream")
+        cache = "no-store" if ext in (".html", ".htm") else "max-age=86400"
+        self._serve_file(target, ctype, cache=cache)
+        return True
 
     def _serve_file(self, path, ctype, cache="no-store"):
         try:

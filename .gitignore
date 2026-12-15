@@ -2,4 +2,4 @@ __pycache__
 log/
 ideas.txt
 re.txt
-deploy.sh
+assets/web/control-ui/
