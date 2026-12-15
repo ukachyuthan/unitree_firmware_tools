@@ -187,6 +187,27 @@ RSYNC_EXCLUDES=(
   --exclude='docs/DEPLOY.md'
 )
 
+# The same exclusions, as tar patterns (no trailing slashes; tar's exclude
+# patterns are unanchored so a bare name matches it anywhere in the tree).
+# Used by the tar-over-ssh fallback when the robot has no rsync.
+TAR_EXCLUDES=(
+  '.git'
+  '.gitignore'
+  'node_modules'
+  '__pycache__'
+  '*.pyc'
+  '*.pyo'
+  'log'
+  '*.swp'
+  '.DS_Store'
+  '.venv'
+  'venv'
+  'ideas.txt'
+  're.txt'
+  'deploy.sh'
+  'docs/DEPLOY.md'
+)
+
 SRC="$SCRIPT_DIR/"
 DEST="$ROBOT:$ROBOT_DIR/"
 
@@ -284,6 +305,31 @@ check_control_ui() {
   fi
 }
 
+# ---------------------------------------------------------------------------
+# Transport selection
+#
+# rsync is preferred (incremental, shows a diff), but the robot's onboard OS
+# often ships without it and has no internet to apt-install it. So we detect
+# whether BOTH ends have rsync; if the robot does not, we fall back to a
+# tar-over-ssh stream, which only needs tar+gzip (universally present) and has
+# the same "add/update, never delete" semantics as our no-delete rsync.
+# ---------------------------------------------------------------------------
+REMOTE_RSYNC=""   # cache: "" unknown, "yes", "no"
+remote_has_rsync() {
+  if [ -z "$REMOTE_RSYNC" ]; then
+    if ssh_exec 'command -v rsync >/dev/null 2>&1'; then
+      REMOTE_RSYNC="yes"
+    else
+      REMOTE_RSYNC="no"
+    fi
+  fi
+  [ "$REMOTE_RSYNC" = "yes" ]
+}
+
+use_rsync() {
+  command -v rsync >/dev/null 2>&1 && remote_has_rsync
+}
+
 do_rsync() {
   local dry="$1"   # "yes" or "no"
   local -a cmd=(rsync -avz --human-readable "${RSYNC_EXCLUDES[@]}" -e "$(rsh_string)")
@@ -299,6 +345,44 @@ do_rsync() {
   else
     printf '    %s\n' "${cmd[*]}"
     "${cmd[@]}"
+  fi
+}
+
+do_tar() {
+  local dry="$1"   # "yes" or "no"
+  local -a tarex=()
+  local p
+  for p in "${TAR_EXCLUDES[@]}"; do tarex+=(--exclude="$p"); done
+
+  if [ "$dry" = "yes" ]; then
+    info "tar preview — files that WOULD be sent (full list, not a diff):"
+    tar -C "$SRC" "${tarex[@]}" -cf /dev/null -v . 2>&1 | sed 's,^\./,    ,' | head -n 300
+    return 0
+  fi
+
+  info "tar-over-ssh:"
+  printf '    tar -C %s [excludes] -czf - . | ssh %s "tar -C %s -xzf -"\n' "$SRC" "$ROBOT" "$ROBOT_DIR"
+  ssh_exec "mkdir -p '$ROBOT_DIR'"
+  if [ "$USE_SSHPASS" -eq 1 ]; then
+    tar -C "$SRC" "${tarex[@]}" -czf - . \
+      | sshpass -e ssh "${SSH_OPTS[@]}" "$ROBOT" "tar -C '$ROBOT_DIR' -xzf -"
+  else
+    tar -C "$SRC" "${tarex[@]}" -czf - . \
+      | ssh "${SSH_OPTS[@]}" "$ROBOT" "tar -C '$ROBOT_DIR' -xzf -"
+  fi
+}
+
+# Copy the repo to the robot using whichever transport is available.
+do_copy() {
+  local dry="$1"
+  if use_rsync; then
+    info "transport: rsync (both ends have it)"
+    do_rsync "$dry"
+  else
+    if command -v rsync >/dev/null 2>&1 && [ "$REMOTE_RSYNC" = "no" ]; then
+      warn "robot has no rsync — using tar-over-ssh fallback."
+    fi
+    do_tar "$dry"
   fi
 }
 
@@ -327,13 +411,12 @@ case "$MODE" in
     warn "Re-run with ${C_BOLD}--run${C_RESET} to actually deploy."
     echo
     check_control_ui
-    info "rsync preview (--dry-run; no reachability required, but SSH may prompt):"
+    info "copy preview (no changes are made):"
     echo
-    # Show what WOULD be copied. This still talks to the robot over SSH to diff,
-    # so it only works if the robot is reachable; if it is not, that's fine for a
-    # preview and rsync will simply report the connection error.
-    if ! do_rsync yes; then
-      warn "rsync preview could not reach $ROBOT (expected if the robot is offline)."
+    # Show what WOULD be copied. rsync talks to the robot to compute a diff; the
+    # tar fallback just lists local files. Either way nothing is written.
+    if ! do_copy yes; then
+      warn "copy preview could not reach $ROBOT (expected if the robot is offline)."
     fi
     echo
     info "Restart commands that WOULD run on the robot (--run):"
@@ -350,7 +433,7 @@ case "$MODE" in
     require_reachable
     echo
     info "Copying repo to $DEST ..."
-    do_rsync no
+    do_copy no
     ok "Copy complete."
     echo
     info "Restarting the dashboard on the robot ..."
