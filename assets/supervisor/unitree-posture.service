@@ -1,0 +1,19 @@
+[Unit]
+Description=Unitree Posture (stay-down-on-boot + front-LED status)
+Documentation=https://github.com/legion1581/unitree_firmware_tools
+# Independent of the main stack (like the guardian) so it can keep the robot down
+# and drive the status LED even while the stack is still coming up or unhealthy.
+DefaultDependencies=no
+After=network-pre.target
+Conflicts=shutdown.target
+Before=shutdown.target
+
+[Service]
+Type=simple
+ExecStart=/usr/local/sbin/unitree-posture.sh
+Restart=always
+RestartSec=3
+KillMode=process
+
+[Install]
+WantedBy=multi-user.target
